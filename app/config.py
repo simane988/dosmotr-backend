@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     image_cache_dir: str = "/var/cache/dosmotr/img"
     image_cache_ttl: int = 60 * 24 * 3600
     image_cache_max_bytes: int = 4 * 1024**3
+    image_cache_error_ttl: int = 600
+    image_cache_prune_interval: int = 300
 
     # Per client IP. Bursts are what a screenful of posters or a fast typist costs.
     api_rate_per_second: float = 5.0
@@ -34,6 +36,13 @@ class Settings(BaseSettings):
     image_rate_burst: int = 60
 
     upstream_timeout: float = 20.0
+
+    # A ceiling on what everyone together can spend of the source's quota. Per-IP limits
+    # cannot see a distributed flood; this can, and the upstream credential is the one
+    # thing here that cannot be rotated cheaply.
+    upstream_rate_per_second: float = 10.0
+    upstream_rate_burst: int = 40
+    upstream_max_concurrency: int = 16
 
 
 settings = Settings()  # type: ignore[call-arg]

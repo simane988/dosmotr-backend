@@ -27,11 +27,12 @@ from typing import Any, Awaitable, Callable
 from fastapi import APIRouter, Depends, FastAPI, Header, Path, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.cache import ImageCache, JsonCache
+from app.cache import MISSING, ImageCache, JsonCache
 from app.config import settings
 from app.contract import IMAGE_SIZES, MovieDetails, SearchResponse, SeasonDetails, TvDetails
 from app.providers import CatalogProvider, UpstreamError, build_provider
 from app.ratelimit import RateLimiter, client_ip
+from app.upstream import UpstreamGate
 
 log = logging.getLogger("dosmotr")
 
@@ -44,9 +45,16 @@ image_cache = ImageCache(
     directory=settings.image_cache_dir,
     ttl=settings.image_cache_ttl,
     max_bytes=settings.image_cache_max_bytes,
+    error_ttl=settings.image_cache_error_ttl,
+    prune_interval=settings.image_cache_prune_interval,
 )
 api_limiter = RateLimiter(settings.api_rate_per_second, settings.api_rate_burst)
 image_limiter = RateLimiter(settings.image_rate_per_second, settings.image_rate_burst)
+upstream_gate = UpstreamGate(
+    rate_per_second=settings.upstream_rate_per_second,
+    burst=settings.upstream_rate_burst,
+    max_concurrency=settings.upstream_max_concurrency,
+)
 
 
 @asynccontextmanager
@@ -121,7 +129,10 @@ async def _cached(key: str, load: Callable[[], Awaitable[Any]], response: Respon
 
     async def load_or_capture() -> Any:
         try:
-            return await load()
+            # Inside the cache lock, so only actual misses are metered against the
+            # source — a cache hit costs the upstream nothing and must not be shed.
+            async with upstream_gate:
+                return await load()
         except UpstreamError as exc:
             if exc.status == 404:
                 return exc
@@ -205,9 +216,20 @@ async def artwork(
     if not path or path.startswith("/") or ".." in path:
         raise UpstreamError("bad image path", status=404)
 
+    async def load() -> tuple[bytes, str] | None:
+        async with upstream_gate:
+            try:
+                return await provider.fetch_image(size, path)
+            except UpstreamError as exc:
+                if exc.status == 404:
+                    return MISSING
+                raise
+
     body, content_type, status = await image_cache.get_or_load(
-        f"{provider.name}:{size}:{path}", lambda: provider.fetch_image(size, path)
+        f"{provider.name}:{size}:{path}", load
     )
+    if body is None:
+        raise UpstreamError("no such artwork", status=404)
     return Response(
         content=body,
         media_type=content_type,

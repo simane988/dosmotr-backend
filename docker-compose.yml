@@ -16,6 +16,19 @@ services:
       - catalog-images:/var/cache/dosmotr/img
     expose:
       - "8080"
+    # The process writes to exactly one directory, and it is a volume. Everything else
+    # being immutable means a bug that reaches the filesystem has nowhere to land.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Caps, not tuning: the JSON cache and the rate-limit buckets are bounded, so past
+    # this the container is misbehaving and should be restarted rather than swap the box.
+    mem_limit: 512m
+    pids_limit: 256
     logging: &logging
       # Docker's default is an unbounded json file, which fills a small VPS disk in
       # months and takes the service down with it.
@@ -40,6 +53,17 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+      # A bind mount, not a volume: fail2ban runs on the host and has to read this.
+      - ./logs:/var/log/caddy
+    cap_drop:
+      - ALL
+    cap_add:
+      # The only privilege it actually needs — 80 and 443 are below 1024.
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 128
     logging: *logging
 
 volumes:
