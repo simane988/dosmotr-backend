@@ -1,0 +1,12 @@
+{$BACKEND_DOMAIN} {
+	encode gzip
+
+	reverse_proxy catalog:8080 {
+		header_up X-Forwarded-For {remote_host}
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
