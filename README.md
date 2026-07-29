@@ -1,161 +1,193 @@
 # dosmotr-backend
 
-Catalogue backend for the «Досмотр» Android app (`~/projects/dosmotr-app`), deployed with
-Docker Compose. A FastAPI service serves the app's own `/v1/*` contract and fills it,
-today, from TMDB.
+Бэкенд каталога для Android-приложения «Досмотр» (`~/projects/dosmotr-app`),
+разворачивается через Docker Compose. Сервис на FastAPI отдаёт собственный контракт
+приложения `/v1/*` и наполняет его — сегодня — из TMDB.
 
-It is not a proxy. Every response is built from the contract models in
-`app/contract.py`, and a provider adapter is what turns an upstream's JSON into them.
-That is the whole point of the indirection:
+Это не прокси. Каждый ответ собирается из моделей контракта в `app/contract.py`, а
+превращает в них чужой JSON адаптер провайдера. Ради этого вся прослойка и существует:
 
-- **The app has no idea where titles come from.** It calls `/v1/search`, `/v1/tv/{id}`
-  and so on and parses shapes this repo owns. Changing provider is a new adapter plus
-  `CATALOG_PROVIDER` in `.env` — installed builds keep working, even if the new source
-  spells everything differently.
-- **The upstream key never ships.** It exists only in `.env` on the server. Anyone who
-  pulls the APK apart finds a backend token, and that token is rotatable in one deploy.
-- **Regional blocks stop mattering.** TMDB refuses requests from Russian IPs, but the
-  request it sees comes from this server, not from the phone.
+- **Приложение не знает, откуда берутся тайтлы.** Оно ходит в `/v1/search`, `/v1/tv/{id}`
+  и разбирает формат, которым владеет этот репозиторий. Смена источника — новый адаптер
+  плюс `CATALOG_PROVIDER` в `.env`; установленные сборки продолжают работать, даже если
+  новый источник называет всё иначе.
+- **Ключ провайдера никуда не уезжает.** Он живёт только в `.env` на сервере. Тот, кто
+  разберёт APK, найдёт там токен бэкенда, а этот токен меняется одним деплоем.
+- **Региональные блокировки перестают существовать.** TMDB не отвечает на запросы с
+  российских адресов, но запрос к нему уходит с этого сервера, а не с телефона.
 
-Responses are cached, so repeated searches and already-seen posters never leave the box.
+Ответы кэшируются, так что повторные поиски и уже виденные постеры за пределы машины не
+уходят.
 
-## The contract
+Английская версия: [README-EN.md](README-EN.md).
 
-| Path | Auth | Returns | Cache |
+## Контракт
+
+| Путь | Авторизация | Отдаёт | Кэш |
 |---|---|---|---|
-| `GET /v1/search?query=&page=` | `X-Backend-Token` | `SearchResponse` | 6 h |
-| `GET /v1/trending` | `X-Backend-Token` | `SearchResponse` | 6 h |
-| `GET /v1/tv/{id}` | `X-Backend-Token` | `TvDetails` | 6 h |
-| `GET /v1/tv/{id}/season/{n}` | `X-Backend-Token` | `SeasonDetails` | 6 h |
-| `GET /v1/movie/{id}` | `X-Backend-Token` | `MovieDetails` | 6 h |
-| `GET /img/{size}/{path}` | none | image bytes | 60 d, on disk |
-| `GET /healthz` | none | `ok` | — |
-| anything else | — | 404 | — |
+| `GET /v1/search?query=&page=` | `X-Backend-Token` | `SearchResponse` | 6 ч |
+| `GET /v1/trending` | `X-Backend-Token` | `SearchResponse` | 6 ч |
+| `GET /v1/tv/{id}` | `X-Backend-Token` | `TvDetails` | 6 ч |
+| `GET /v1/tv/{id}/season/{n}` | `X-Backend-Token` | `SeasonDetails` | 6 ч |
+| `GET /v1/movie/{id}` | `X-Backend-Token` | `MovieDetails` | 6 ч |
+| `GET /img/{size}/{path}` | нет | байты картинки | 60 д, на диске |
+| `GET /healthz` | нет | `ok` | — |
+| всё остальное | — | 404 | — |
 
-The models live in `app/contract.py` and mirror `data/remote/CatalogDto.kt` in the app,
-field for field. Fields the app declares non-null are never serialised as null — the
-adapters coerce missing upstream values into the same defaults the app would fall back
-to. `X-Cache-Status: HIT|MISS` is on every `/v1` and `/img` response.
+Модели лежат в `app/contract.py` и поле в поле повторяют `data/remote/CatalogDto.kt` в
+приложении. То, что приложение объявило non-null, никогда не сериализуется как null:
+адаптеры подставляют ровно те же значения по умолчанию, к которым приложение откатилось
+бы само. На каждом ответе `/v1` и `/img` есть заголовок `X-Cache-Status: HIT|MISS`.
 
-Search returns only titles: people come back from a multi-search upstream and are
-dropped here rather than in the app. Series carry `name` and `first_air_date`, films
-carry `title` and `release_date`, and the other field stays null, so `media_type` is the
-only thing the app has to branch on.
+Поиск возвращает только тайтлы: людей мультипоиск отдаёт, но отсеиваются они здесь, а не
+в приложении. У сериала заполнены `name` и `first_air_date`, у фильма — `title` и
+`release_date`, встречное поле остаётся null, так что ветвиться приложению приходится
+только по `media_type`.
 
-Artwork is unauthenticated because the upstream needs no key for it; requiring the token
-would only mean teaching the image loader to send one, for nothing. Sizes are validated
-against the contract's list before anything is fetched, and `{path}` is refused if it
-could climb out of the provider's image tree.
+Картинки не требуют токена: ключ провайдера на них всё равно не тратится, и требование
+токена означало бы только необходимость научить загрузчик изображений его слать — ни за
+чем. Размер сверяется со списком из контракта до любого обращения к источнику, а `{path}`
+отклоняется, если по нему можно выбраться за пределы дерева картинок провайдера.
 
-Two things are pinned here rather than in the app, because both are properties of the
-source and not of the client: `CATALOG_LANGUAGE` (default `ru-RU`) and adult filtering.
+Две вещи прибиты здесь, а не в приложении, потому что обе — свойства источника, а не
+клиента: `CATALOG_LANGUAGE` (по умолчанию `ru-RU`) и фильтрация взрослого контента.
 
-A missing title is remembered as a 404 for 10 minutes; a *broken* upstream is not cached
-at all, so an outage ends on its own instead of being pinned in front of the app for six
-hours.
+Отсутствующий тайтл запоминается как 404 на 10 минут; *сломанный* источник не кэшируется
+вовсе — иначе авария зависла бы перед приложением на шесть часов вместо того, чтобы
+пройти самой.
 
-Rate limits are per client IP: 5 r/s (burst 20) for `/v1`, 30 r/s (burst 60) for images.
-Caddy passes the real address through `X-Forwarded-For`, otherwise every bucket would be
-Caddy itself. The buckets live in the process, which is also why the container runs a
-single uvicorn worker: a second one would halve the cache hit rate and double the limits.
+Лимиты — на IP клиента: 5 r/s (burst 20) для `/v1`, 30 r/s (burst 60) для картинок. Caddy
+пробрасывает реальный адрес через `X-Forwarded-For`, иначе все счётчики были бы счётчиком
+самого Caddy. Ведро живёт в процессе — поэтому же в контейнере ровно один воркер uvicorn:
+второй вдвое срезал бы попадания в кэш и вдвое поднял бы фактические лимиты.
 
-## Layout
+## Структура
 
 ```
 app/
-├── main.py          routes, auth, rate limiting, cache wiring
-├── contract.py      the response models — the app's whole view of this service
-├── config.py        settings from the environment
-├── cache.py         JSON in memory (TTL + LRU + single-flight), artwork on disk
-├── ratelimit.py     per-IP token buckets
+├── main.py          роуты, авторизация, лимиты, обвязка кэшей
+├── contract.py      модели ответов — всё, что приложение знает об этом сервисе
+├── config.py        настройки из окружения
+├── cache.py         JSON в памяти (TTL + LRU + single-flight), картинки на диске
+├── ratelimit.py     token bucket на IP
 └── providers/
-    ├── base.py      CatalogProvider — what a source has to be able to do
-    └── tmdb.py      the only adapter today
-tests/               mapping tests, endpoint tests against a non-TMDB stub
+    ├── base.py      CatalogProvider — что источник обязан уметь
+    └── tmdb.py      единственный адаптер сегодня
+tests/               тесты маппинга и эндпоинтов против stub-провайдера
 ```
 
-## Adding a provider
+## Как добавить провайдера
 
-1. Write `app/providers/<name>.py` with the methods in `providers/base.py`, returning
-   contract objects. Nothing outside that file may know the new source exists.
-2. Register it in `build_provider`.
-3. Set `CATALOG_PROVIDER=<name>` and `UPSTREAM_KEY` in `.env`, `docker compose up -d`.
+1. Написать `app/providers/<имя>.py` с методами из `providers/base.py`, возвращающими
+   объекты контракта. За пределами этого файла о новом источнике знать никто не должен.
+2. Зарегистрировать его в `build_provider`.
+3. Выставить `CATALOG_PROVIDER=<имя>` и `UPSTREAM_KEY` в `.env`, `docker compose up -d`.
 
-Two things the app assumes and an adapter has to honour: ids are integers and stable
-(they end up in Room as `tv_1399` / `movie_550`), and season 0 exists but is skipped by
-the app, so it must not be renumbered.
+Два допущения приложения, которые адаптер обязан соблюсти: id — целые и стабильные (они
+оседают в Room как `tv_1399` / `movie_550`), и нулевой сезон существует, но приложением
+пропускается, поэтому перенумеровывать сезоны нельзя.
 
-## Where to host it
+## Где это держать
 
-The host has to be **outside Russia** — otherwise TMDB blocks the backend itself — while
-still being **reachable from Russia**. Any cheap VPS in Finland, Germany or the
-Netherlands (2–3 €/mo) satisfies both. Cloudflare Workers looks tempting and is free, but
-Cloudflare is throttled in Russia over ECH, which defeats the whole point.
+Хост должен быть **вне России** — иначе TMDB заблокирует сам бэкенд — и при этом
+**доступен из России**. Любой дешёвый VPS в Финляндии, Германии или Нидерландах (2–3 €/мес)
+подходит по обоим пунктам. Cloudflare Workers выглядит соблазнительно и бесплатен, но
+Cloudflare в России душат по ECH, что убивает весь смысл.
 
-## Deploy
+## Деплой
 
-DNS first: an A record for `BACKEND_DOMAIN` pointing at the host. Caddy's ACME challenge
-needs port 80 to already resolve here, so do this before the first `up`.
+Сначала DNS: A-запись для `BACKEND_DOMAIN` на адрес хоста. ACME-челлендж Caddy требует,
+чтобы 80-й порт уже резолвился сюда, поэтому запись заводится до первого `up` —
+Let's Encrypt ограничивает частоту неудачных попыток.
 
 ```bash
-git clone <this repo> dosmotr-backend && cd dosmotr-backend
+git clone git@github.com:simane988/dosmotr-backend.git && cd dosmotr-backend
 cp .env.example .env
 $EDITOR .env                    # UPSTREAM_KEY, BACKEND_TOKEN, BACKEND_DOMAIN
 docker compose up -d --build
 ```
 
-Generate the token with `openssl rand -hex 32`.
+Токен генерируется через `openssl rand -hex 32`.
 
-Check it:
+Обновление — `git pull && docker compose up -d --build`. Пересоздаётся только изменившийся
+контейнер: Caddy сохраняет сертификат, том `catalog-images` сохраняет кэш постеров, так
+что деплой не отправляет библиотеки всех пользователей заново тянуть картинки из
+источника. JSON-кэш в памяти действительно стартует холодным — наполняется сам за минуты
+использования. Откат — `git checkout <sha> && docker compose up -d --build`; именно
+поэтому на сервере собирать можно только закоммиченное дерево.
+
+### Либо: готовый образ
+
+CI собирает `ghcr.io/simane988/dosmotr-backend` на каждый зелёный push в `master`, так что
+сервер может не собирать вовсе — на машине с 512 МБ это заметно, `pip install` там самое
+тяжёлое, что вообще происходит. Хосту тогда нужны только `docker-compose.yml`, `Caddyfile`
+и `.env`, исходники не нужны:
+
+```bash
+docker compose pull && docker compose up -d
+```
+
+Если репозиторий приватный, пакет тоже приватный: один раз `docker login ghcr.io` с
+classic PAT, у которого есть `read:packages`. Пин и откат — `CATALOG_TAG=sha-<коммит>` в
+`.env`; образ тегается и как `latest`, и по полному sha коммита.
+
+На каждом хосте выбирается один из двух способов и дальше не меняется. Compose объявляет и
+`build`, и `image`, поэтому хост, который хоть раз собирал локально, так и будет крутить
+свою устаревшую сборку, пока ему не скажут `pull`.
+
+Проверка:
 
 ```bash
 curl https://dosmotr.g3ck0-tech.ru/healthz                          # ok
 curl -so /dev/null -w '%{http_code}\n' \
-  "https://dosmotr.g3ck0-tech.ru/v1/search?query=breaking"           # 403 — no token
+  "https://dosmotr.g3ck0-tech.ru/v1/search?query=breaking"           # 403 — без токена
 curl -H "X-Backend-Token: $BACKEND_TOKEN" \
   "https://dosmotr.g3ck0-tech.ru/v1/search?query=breaking" | head -c 200
 curl -sI https://dosmotr.g3ck0-tech.ru/img/w342/xyz.jpg | grep -i x-cache-status
 ```
 
-## Tests
+## Тесты
 
 ```bash
 pip install -r requirements-dev.txt
 pytest
 ```
 
-`tests/test_tmdb_mapping.py` pins the mapping — the tests that catch a provider swap
-quietly changing the contract. `tests/test_api.py` drives every endpoint through a stub
-provider that has never heard of TMDB, which is how the routes are kept honest about
-depending on the contract and not on the source.
+CI (`.github/workflows/ci.yml`) гоняет их на 3.12 — той же версии, что в образе — на каждый
+push и pull request, и без зелёных тестов в GHCR ничего не публикуется.
 
-No network is touched by either.
+`tests/test_tmdb_mapping.py` фиксирует маппинг — это те тесты, которые поймают, что смена
+провайдера тихо поменяла контракт. `tests/test_api.py` прогоняет все эндпоинты через
+stub-провайдер, который про TMDB никогда не слышал; так и проверяется, что роуты зависят
+от контракта, а не от источника.
 
-## Point the app at it
+Сеть не трогает ни один из них.
 
-In the app's `local.properties` (never committed):
+## Как направить приложение сюда
+
+В `local.properties` приложения (не коммитится):
 
 ```properties
 backend.url=https://dosmotr.g3ck0-tech.ru
-backend.token=<the same BACKEND_TOKEN>
+backend.token=<тот же BACKEND_TOKEN>
 ```
 
-Then `./gradlew installRelease`. A build with no `backend.url` still compiles: search and
-refresh are disabled and only manual entry works.
+Дальше `./gradlew installRelease`. Сборка без `backend.url` тоже компилируется: поиск и
+обновление выключены, остаётся ручное добавление.
 
-## Rotating the token
+## Ротация токена
 
 ```bash
 $EDITOR .env && docker compose up -d
 ```
 
-Then rebuild the app with the new `backend.token`. Old builds start getting 403 and show
-the "поиск недоступен" empty state; the library keeps working, since Room is the source
-of truth and only search and refresh need the network.
+Потом пересобрать приложение с новым `backend.token`. Старые сборки начинают получать 403 и
+показывают пустое состояние «поиск недоступен»; библиотека продолжает работать, потому что
+источник правды — Room, а сеть нужна только поиску и обновлению.
 
-## Attribution
+## Атрибуция
 
-While TMDB is the source, its terms still require the *app* to show the TMDB logo and the
-line "This application uses TMDB and the TMDB APIs but is not endorsed, certified, or
-otherwise approved by TMDB." Hiding the provider behind this backend does not remove that
-obligation — it only removes the coupling.
+Пока источник — TMDB, его условия по-прежнему требуют, чтобы *приложение* показывало логотип
+TMDB и строку «This application uses TMDB and the TMDB APIs but is not endorsed, certified,
+or otherwise approved by TMDB». То, что провайдер спрятан за этим бэкендом, обязательства не
+снимает — оно снимает только связанность.
