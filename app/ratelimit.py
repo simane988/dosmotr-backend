@@ -31,6 +31,10 @@ class RateLimiter:
         self._maybe_prune(now)
         return allowed
 
+    def reset(self) -> None:
+        """Forget every bucket. For tests, which share one process and one client IP."""
+        self._buckets.clear()
+
     def _maybe_prune(self, now: float) -> None:
         """Forget idle clients so the dict cannot grow without bound.
 

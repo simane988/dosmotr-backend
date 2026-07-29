@@ -11,6 +11,18 @@ services:
       BACKEND_TOKEN: ${BACKEND_TOKEN:?set BACKEND_TOKEN in .env}
       CATALOG_PROVIDER: ${CATALOG_PROVIDER:-tmdb}
       CATALOG_LANGUAGE: ${CATALOG_LANGUAGE:-ru-RU}
+      # What may be spent of the source's quota, and how much of that one caller may
+      # have. Listed here rather than left to the defaults in `config.py` because the
+      # right numbers depend on the upstream plan, and finding out that they were wrong
+      # means the key is already rate-limited.
+      UPSTREAM_RATE_PER_SECOND: ${UPSTREAM_RATE_PER_SECOND:-10}
+      UPSTREAM_RATE_BURST: ${UPSTREAM_RATE_BURST:-40}
+      UPSTREAM_CLIENT_RATE_PER_SECOND: ${UPSTREAM_CLIENT_RATE_PER_SECOND:-1}
+      UPSTREAM_CLIENT_RATE_BURST: ${UPSTREAM_CLIENT_RATE_BURST:-15}
+      IMAGE_UPSTREAM_RATE_PER_SECOND: ${IMAGE_UPSTREAM_RATE_PER_SECOND:-40}
+      IMAGE_UPSTREAM_RATE_BURST: ${IMAGE_UPSTREAM_RATE_BURST:-120}
+      IMAGE_UPSTREAM_CLIENT_RATE_PER_SECOND: ${IMAGE_UPSTREAM_CLIENT_RATE_PER_SECOND:-8}
+      IMAGE_UPSTREAM_CLIENT_RATE_BURST: ${IMAGE_UPSTREAM_CLIENT_RATE_BURST:-60}
     volumes:
       # Only the artwork survives a restart; mapped JSON is cheap enough to rebuild.
       - catalog-images:/var/cache/dosmotr/img

@@ -12,6 +12,8 @@ adapters coerce missing upstream values into them.
 
 from __future__ import annotations
 
+import re
+
 from pydantic import BaseModel
 
 
@@ -94,3 +96,10 @@ class MovieDetails(BaseModel):
 #: Artwork sizes the app may ask for under `/img/{size}/{path}`. Part of the contract,
 #: so an adapter for a provider with different sizes has to map them onto these.
 IMAGE_SIZES = frozenset({"w92", "w154", "w185", "w300", "w342", "w500", "w780", "original"})
+
+#: The shape of an artwork path in a catalogue response: one flat segment, a hash-like
+#: name, an image extension. Checking the shape rather than only rejecting `..` is what
+#: keeps `/img/<size>/<anything>` from being a way to point this backend at arbitrary
+#: paths on the provider's image host — a request it makes with our address and our
+#: connection, and stores on our disk.
+IMAGE_PATH = re.compile(r"[A-Za-z0-9_-]{1,128}\.(?:jpg|jpeg|png|webp|svg)")
