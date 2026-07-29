@@ -1,7 +1,10 @@
+# Two ways to run the same thing, and the service is declared for both: `build` is what
+# `up -d --build` uses on the server, `image` is what `pull` fetches from GHCR. Pick one
+# per host and stay with it, or a stale local build will shadow a newer published image.
 services:
   catalog:
     build: .
-    image: dosmotr/catalog:latest
+    image: ghcr.io/simane988/dosmotr-backend:${CATALOG_TAG:-latest}
     restart: unless-stopped
     environment:
       UPSTREAM_KEY: ${UPSTREAM_KEY:?set UPSTREAM_KEY in .env}
@@ -13,6 +16,13 @@ services:
       - catalog-images:/var/cache/dosmotr/img
     expose:
       - "8080"
+    logging: &logging
+      # Docker's default is an unbounded json file, which fills a small VPS disk in
+      # months and takes the service down with it.
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Terminates TLS and gets a Let's Encrypt certificate on its own. Point an A
   # record at the host first: the ACME challenge needs port 80 to resolve here.
@@ -30,6 +40,7 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+    logging: *logging
 
 volumes:
   catalog-images:
