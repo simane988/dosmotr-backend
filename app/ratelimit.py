@@ -23,12 +23,13 @@ class RateLimiter:
         now = time.monotonic()
         tokens, last_seen = self._buckets.get(client, (self._burst, now))
         tokens = min(self._burst, tokens + (now - last_seen) * self._rate)
-        if tokens < 1.0:
-            self._buckets[client] = (tokens, now)
-            return False
-        self._buckets[client] = (tokens - 1.0, now)
+        allowed = tokens >= 1.0
+        self._buckets[client] = (tokens - 1.0 if allowed else tokens, now)
+        # Pruning has to happen on the refusal path too, and that is the whole point:
+        # under a distributed flood almost every call is a refusal, so counting only
+        # the allowed ones would stop pruning exactly when the dict grows fastest.
         self._maybe_prune(now)
-        return True
+        return allowed
 
     def _maybe_prune(self, now: float) -> None:
         """Forget idle clients so the dict cannot grow without bound.

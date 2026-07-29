@@ -1,12 +1,49 @@
+# Caddy's defaults leave request reading unbounded, which is all slowloris needs: a
+# handful of connections dribbling headers forever costs the attacker nothing and costs
+# us a connection slot each. Everything below is still generous for a phone on a bad
+# train connection.
+{
+	servers {
+		timeouts {
+			read_body 10s
+			read_header 5s
+			write 30s
+			idle 2m
+		}
+		max_header_size 16KB
+	}
+}
+
 {$BACKEND_DOMAIN} {
 	encode gzip
 
+	header {
+		# The app only ever talks to this over https, so say so: a downgrade stops being
+		# something an attacker on the phone's network gets to try.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		# Nothing here is meant to be framed — there is no browser UI at all.
+		X-Frame-Options "DENY"
+		-Server
+	}
+
 	reverse_proxy catalog:8080 {
+		# Caddy warns this is unnecessary. It is not: the default *appends* the client
+		# address to whatever X-Forwarded-For the client sent, so a request carrying
+		# `X-Forwarded-For: 1.2.3.4` arrives as `1.2.3.4, <real ip>` and the leftmost
+		# entry — the one the rate limiter reads — is attacker-chosen. Setting it
+		# replaces the header outright.
 		header_up X-Forwarded-For {remote_host}
 	}
 
 	log {
-		output stdout
-		format console
+		# A file rather than stdout, because fail2ban reads it (see deploy/). Caddy
+		# rotates it itself, so this does not become the thing that fills the disk.
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format json
 	}
 }

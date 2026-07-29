@@ -4,6 +4,8 @@ Using a stub here is the point: if these pass against something that has never h
 of TMDB, the routes really do depend on the contract and not on the source.
 """
 
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -12,6 +14,7 @@ from app.contract import MovieDetails, SearchResponse, SearchResult, SeasonDetai
 from app.main import app, get_provider, json_cache
 from app.providers.base import UpstreamError
 from app.ratelimit import RateLimiter, client_ip
+from app.upstream import UpstreamGate
 
 TOKEN = {"X-Backend-Token": "test-token"}
 
@@ -198,6 +201,65 @@ def test_a_broken_upstream_is_not_cached(client, provider):
     assert calls["n"] == 2  # retrying is what makes an outage end by itself
 
 
+def test_artwork_the_source_does_not_have_is_a_404(client, provider):
+    async def missing(*_):
+        raise UpstreamError("no such artwork", status=404)
+
+    provider.fetch_image = missing
+    assert client.get("/img/w342/gone.jpg").status_code == 404
+
+
+def test_a_missing_artwork_is_not_fetched_twice(client, provider):
+    calls = {"n": 0}
+
+    async def missing(*_):
+        calls["n"] += 1
+        raise UpstreamError("no such artwork", status=404)
+
+    provider.fetch_image = missing
+    client.get("/img/w342/absent.jpg")
+    client.get("/img/w342/absent.jpg")
+    # Otherwise /img/<anything> is an unauthenticated way to make this box hammer the
+    # provider once per request, for as long as somebody cares to keep asking.
+    assert calls["n"] == 1
+
+
+def test_only_cache_misses_are_metered_against_the_source(client, provider, monkeypatch):
+    # One request's worth of budget, and effectively no refill during the test.
+    monkeypatch.setattr(
+        "app.main.upstream_gate", UpstreamGate(rate_per_second=0.0001, burst=1, max_concurrency=4)
+    )
+
+    assert client.get("/v1/tv/11", headers=TOKEN).status_code == 200
+    # Served from the cache, so it costs the source nothing and must not be shed.
+    assert client.get("/v1/tv/11", headers=TOKEN).status_code == 200
+    # A miss, with the budget already spent.
+    assert client.get("/v1/tv/12", headers=TOKEN).status_code == 503
+
+
+class TestUpstreamGate:
+    async def test_it_sheds_once_the_budget_is_spent(self):
+        gate = UpstreamGate(rate_per_second=0.0001, burst=1, max_concurrency=4)
+
+        async with gate:
+            pass
+        with pytest.raises(UpstreamError) as caught:
+            async with gate:
+                pass
+        # 503, not 429: the client's own rate is fine, we are protecting the upstream.
+        assert caught.value.status == 503
+
+    async def test_a_slot_is_returned_even_when_the_call_fails(self):
+        gate = UpstreamGate(rate_per_second=1000, burst=1000, max_concurrency=1)
+
+        with pytest.raises(RuntimeError):
+            async with gate:
+                raise RuntimeError("upstream blew up")
+
+        async with gate:  # would deadlock if the semaphore leaked
+            pass
+
+
 class TestRateLimiter:
     def test_the_burst_is_spent_then_refused(self):
         limiter = RateLimiter(rate_per_second=1, burst=3)
@@ -216,6 +278,25 @@ class TestRateLimiter:
         assert not limiter.allow("1.2.3.4")
         now[0] += 0.5
         assert limiter.allow("1.2.3.4")
+
+    def test_idle_clients_are_forgotten_even_while_refusing(self, monkeypatch):
+        # Under a distributed flood nearly every call is a refusal. Pruning only on the
+        # allowed path meant the table grew fastest exactly when it was never cleaned.
+        monkeypatch.setattr("app.ratelimit._PRUNE_EVERY", 10)
+        now = [1000.0]
+        monkeypatch.setattr("app.ratelimit.time.monotonic", lambda: now[0])
+        limiter = RateLimiter(rate_per_second=1, burst=1)
+
+        for i in range(50):
+            limiter.allow(f"10.0.0.{i}")
+            limiter.allow(f"10.0.0.{i}")  # second call from each is a refusal
+        assert len(limiter._buckets) == 50
+
+        now[0] += 3600
+        for _ in range(10):  # _PRUNE_EVERY, all of them refusals after the first
+            limiter.allow("10.0.1.1")
+
+        assert list(limiter._buckets) == ["10.0.1.1"]
 
     def test_the_limited_client_is_the_phone_not_the_proxy(self):
         assert client_ip({"x-forwarded-for": "203.0.113.7, 10.0.0.2"}, "10.0.0.1") == "203.0.113.7"
@@ -274,8 +355,29 @@ class TestCaches:
         body, content_type, status = await second.get_or_load("w342:a.jpg", load)
         assert (body, content_type, status) == (b"bytes", "image/jpeg", "HIT")
 
+    async def test_a_missing_artwork_is_remembered_but_not_for_long(self, tmp_path, monkeypatch):
+        cache = ImageCache(str(tmp_path), ttl=10**6, max_bytes=10**6, error_ttl=10)
+        calls = {"n": 0}
+
+        async def load():
+            calls["n"] += 1
+            return None  # the source says there is no such image
+
+        body, _, status = await cache.get_or_load("w342:gone.jpg", load)
+        assert (body, status) == (None, "MISS")
+        assert (await cache.get_or_load("w342:gone.jpg", load))[2] == "HIT"
+        assert calls["n"] == 1
+
+        # Far shorter than the 60 days a real image gets: a source that briefly answered
+        # 404 for something it does have should correct itself the same day.
+        later = time.time() + 11
+        monkeypatch.setattr("app.cache.time.time", lambda: later)
+        assert (await cache.get_or_load("w342:gone.jpg", load))[2] == "MISS"
+
     async def test_artwork_is_pruned_once_the_volume_is_full(self, tmp_path):
-        cache = ImageCache(str(tmp_path), ttl=100, max_bytes=2000)
+        # prune_interval=0 because in production the walk is throttled to once every few
+        # minutes; here every write should be allowed to trigger it.
+        cache = ImageCache(str(tmp_path), ttl=100, max_bytes=2000, prune_interval=0)
 
         async def load():
             return b"x" * 900, "image/jpeg"
