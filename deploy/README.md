@@ -54,10 +54,32 @@ sudo fail2ban-client status dosmotr
 It reads `logs/access.log`, the bind mount Caddy writes to, and bans clients that collect
 60 refusals (403 or 429) in a minute. Caddy rotates that file itself.
 
-Check the filter against real traffic before trusting it:
+The jail sets `backend = polling`, and that line is load-bearing. Debian and Ubuntu ship
+`/etc/fail2ban/jail.d/defaults-debian.conf` with `[DEFAULT] backend = systemd`, which
+every jail inherits unless it overrides it — and a jail on the systemd backend ignores
+`logpath` and scans the journal, where Caddy's access log never appears. It starts
+cleanly, reports a healthy status, and matches nothing, ever.
+
+So check that it is reading the file, not merely that it is running:
 
 ```bash
+fail2ban-client get dosmotr logpath          # must list the access.log, not "No file"
 fail2ban-regex logs/access.log deploy/fail2ban/filter.d/dosmotr.conf
+```
+
+`fail2ban-client status dosmotr` is not that check: `0 total failed` is what both a
+quiet hour and a disconnected jail look like.
+
+Prove the ban path end to end without waiting for a real offender — the documentation
+ranges below are safe to use and are unbanned again immediately:
+
+```bash
+sudo fail2ban-client set dosmotr banip 192.0.2.66
+sudo fail2ban-client set dosmotr banip 2001:db8::1
+sudo iptables  -S f2b-dosmotr | grep 192.0.2.66
+sudo ip6tables -S f2b-dosmotr | grep 2001:db8::1
+sudo fail2ban-client set dosmotr unbanip 192.0.2.66
+sudo fail2ban-client set dosmotr unbanip 2001:db8::1
 ```
 
 The jail bans into `DOCKER-USER`, not `INPUT`. This is not a detail: traffic to a
