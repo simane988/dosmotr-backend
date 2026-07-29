@@ -44,5 +44,22 @@ class Settings(BaseSettings):
     upstream_rate_burst: int = 40
     upstream_max_concurrency: int = 16
 
+    # And no single caller may have the whole of it. Only cache misses are counted, and
+    # browsing the catalogue normally is almost entirely hits, so this is far more room
+    # than a phone needs — while a script walking /v1/search with a fresh term each time
+    # runs out after the burst and stops being able to spend the quota for everyone.
+    upstream_client_rate_per_second: float = 1.0
+    upstream_client_rate_burst: int = 15
+
+    # Artwork is metered apart from the catalogue and much more loosely: no key is spent
+    # fetching an image, and one screen of posters the cache has never seen is twenty
+    # misses at once — sharing the numbers above would turn scrolling into a 503. What
+    # this ceiling protects is our own bandwidth and the image cache volume.
+    image_upstream_rate_per_second: float = 40.0
+    image_upstream_rate_burst: int = 120
+    image_upstream_max_concurrency: int = 16
+    image_upstream_client_rate_per_second: float = 8.0
+    image_upstream_client_rate_burst: int = 60
+
 
 settings = Settings()  # type: ignore[call-arg]

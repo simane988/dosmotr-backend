@@ -11,7 +11,17 @@ from fastapi.testclient import TestClient
 
 from app.cache import ImageCache, JsonCache
 from app.contract import MovieDetails, SearchResponse, SearchResult, SeasonDetails, TvDetails
-from app.main import app, get_provider, json_cache
+from app.contract import IMAGE_PATH
+from app.main import (
+    api_limiter,
+    app,
+    get_provider,
+    image_gate,
+    image_limiter,
+    json_cache,
+    search_key,
+    upstream_gate,
+)
 from app.providers.base import UpstreamError
 from app.ratelimit import RateLimiter, client_ip
 from app.upstream import UpstreamGate
@@ -71,6 +81,11 @@ def provider():
     stub = StubProvider()
     app.dependency_overrides[get_provider] = lambda: stub
     json_cache.clear()
+    # Every test here is the same client IP in the same process, so without this the
+    # buckets carry over and a test fails because of how many requests the ones before
+    # it made.
+    for meter in (api_limiter, image_limiter, upstream_gate, image_gate):
+        meter.reset()
     yield stub
     app.dependency_overrides.clear()
 
@@ -151,9 +166,17 @@ def test_trending_needs_no_query(client):
     assert body["results"][0]["title"] == "Кино"
 
 
-def test_artwork_is_served_without_a_token_and_cached(client, provider):
-    first = client.get("/img/w342/abc/def.jpg")
-    second = client.get("/img/w342/abc/def.jpg")
+def test_artwork_needs_a_token_too(client, provider):
+    # Open artwork was a way to make this box fetch and store bytes from the provider's
+    # image host on demand, without holding the secret and without being the app.
+    assert client.get("/img/w342/abc.jpg").status_code == 403
+    assert client.get("/img/w342/abc.jpg", headers={"X-Backend-Token": "no"}).status_code == 403
+    assert provider.calls == 0
+
+
+def test_artwork_is_served_with_a_token_and_cached(client, provider):
+    first = client.get("/img/w342/abc.jpg", headers=TOKEN)
+    second = client.get("/img/w342/abc.jpg", headers=TOKEN)
 
     assert first.status_code == 200
     assert first.content == b"\x89PNG-bytes"
@@ -164,14 +187,30 @@ def test_artwork_is_served_without_a_token_and_cached(client, provider):
 
 
 def test_an_unknown_image_size_never_reaches_the_provider(client, provider):
-    assert client.get("/img/huge/abc.jpg").status_code == 404
+    assert client.get("/img/huge/abc.jpg", headers=TOKEN).status_code == 404
     assert provider.calls == 0
 
 
 def test_an_image_path_cannot_climb_out_of_the_tree(client, provider):
     # Percent-encoded, or httpx would resolve the `..` away before sending anything
     # and the request under test would never reach the route.
-    assert client.get("/img/w342/a/%2e%2e/%2e%2e/etc/passwd").status_code == 404
+    assert client.get("/img/w342/a/%2e%2e/%2e%2e/etc/passwd", headers=TOKEN).status_code == 404
+    assert provider.calls == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "abc/def.jpg",  # nested: catalogue paths are one flat segment
+        "abc.jpg%3Fx=1",  # encoded, or the client would send it as a real query string
+        "abc.php",  # not an image at all
+        "abc",  # no extension
+        "%2fevil.com%2fa.jpg",  # trying for a different host entirely
+        "a" * 200 + ".jpg",  # long enough to be worth refusing on sight
+    ],
+)
+def test_only_catalogue_shaped_image_paths_reach_the_provider(client, provider, path):
+    assert client.get(f"/img/w342/{path}", headers=TOKEN).status_code == 404
     assert provider.calls == 0
 
 
@@ -206,7 +245,7 @@ def test_artwork_the_source_does_not_have_is_a_404(client, provider):
         raise UpstreamError("no such artwork", status=404)
 
     provider.fetch_image = missing
-    assert client.get("/img/w342/gone.jpg").status_code == 404
+    assert client.get("/img/w342/gone.jpg", headers=TOKEN).status_code == 404
 
 
 def test_a_missing_artwork_is_not_fetched_twice(client, provider):
@@ -217,10 +256,10 @@ def test_a_missing_artwork_is_not_fetched_twice(client, provider):
         raise UpstreamError("no such artwork", status=404)
 
     provider.fetch_image = missing
-    client.get("/img/w342/absent.jpg")
-    client.get("/img/w342/absent.jpg")
-    # Otherwise /img/<anything> is an unauthenticated way to make this box hammer the
-    # provider once per request, for as long as somebody cares to keep asking.
+    client.get("/img/w342/absent.jpg", headers=TOKEN)
+    client.get("/img/w342/absent.jpg", headers=TOKEN)
+    # Otherwise /img/<anything shaped like a poster> is a way to make this box hammer
+    # the provider once per request, for as long as somebody cares to keep asking.
     assert calls["n"] == 1
 
 
@@ -237,14 +276,77 @@ def test_only_cache_misses_are_metered_against_the_source(client, provider, monk
     assert client.get("/v1/tv/12", headers=TOKEN).status_code == 503
 
 
+def test_one_caller_cannot_spend_the_whole_upstream_budget(client, provider, monkeypatch):
+    # Plenty of room globally, one miss each per client.
+    monkeypatch.setattr(
+        "app.main.upstream_gate",
+        UpstreamGate(
+            rate_per_second=1000,
+            burst=1000,
+            max_concurrency=4,
+            client_rate_per_second=0.0001,
+            client_burst=1,
+        ),
+    )
+    greedy = {**TOKEN, "X-Forwarded-For": "203.0.113.9"}
+    somebody_else = {**TOKEN, "X-Forwarded-For": "198.51.100.4"}
+
+    assert client.get("/v1/tv/21", headers=greedy).status_code == 200
+    assert client.get("/v1/tv/22", headers=greedy).status_code == 503
+    # The point of the per-client bucket: the flood above did not use up everyone's
+    # quota on the way to being refused.
+    assert client.get("/v1/tv/23", headers=somebody_else).status_code == 200
+
+
+def test_holding_the_token_does_not_make_a_caller_unmetered(client, provider, monkeypatch):
+    # The token ships in every build of the app, so it cannot tell one caller from
+    # another; being authenticated must not be the same as being trusted with the quota.
+    monkeypatch.setattr(
+        "app.main.upstream_gate",
+        UpstreamGate(
+            rate_per_second=1000,
+            burst=1000,
+            max_concurrency=4,
+            client_rate_per_second=0.0001,
+            client_burst=2,
+        ),
+    )
+    who = {**TOKEN, "X-Forwarded-For": "203.0.113.9"}
+
+    codes = [client.get(f"/v1/movie/{i}", headers=who).status_code for i in range(1, 5)]
+    assert codes == [200, 200, 503, 503]
+
+
+def test_artwork_is_metered_apart_from_the_catalogue(client, provider, monkeypatch):
+    # A screenful of posters the cache has never seen must not be able to shut the
+    # catalogue down, and vice versa.
+    monkeypatch.setattr(
+        "app.main.image_gate",
+        UpstreamGate(rate_per_second=0.0001, burst=1, max_concurrency=4),
+    )
+
+    assert client.get("/img/w342/a.jpg", headers=TOKEN).status_code == 200
+    assert client.get("/img/w342/b.jpg", headers=TOKEN).status_code == 503
+    # The catalogue's own budget is untouched by the artwork flood.
+    assert client.get("/v1/tv/31", headers=TOKEN).status_code == 200
+
+
+def test_variants_of_one_search_term_are_a_single_upstream_call(client, provider):
+    for query in ("Игра", "игра", "  игра  ", "игра престолов"):
+        assert client.get("/v1/search", params={"query": query}, headers=TOKEN).status_code == 200
+
+    # Three spellings of one term, plus one genuinely different term.
+    assert provider.calls == 2
+
+
 class TestUpstreamGate:
     async def test_it_sheds_once_the_budget_is_spent(self):
         gate = UpstreamGate(rate_per_second=0.0001, burst=1, max_concurrency=4)
 
-        async with gate:
+        async with gate.spend("1.2.3.4"):
             pass
         with pytest.raises(UpstreamError) as caught:
-            async with gate:
+            async with gate.spend("5.6.7.8"):  # a different caller, same shared budget
                 pass
         # 503, not 429: the client's own rate is fine, we are protecting the upstream.
         assert caught.value.status == 503
@@ -253,11 +355,58 @@ class TestUpstreamGate:
         gate = UpstreamGate(rate_per_second=1000, burst=1000, max_concurrency=1)
 
         with pytest.raises(RuntimeError):
-            async with gate:
+            async with gate.spend("1.2.3.4"):
                 raise RuntimeError("upstream blew up")
 
-        async with gate:  # would deadlock if the semaphore leaked
+        async with gate.spend("1.2.3.4"):  # would deadlock if the semaphore leaked
             pass
+
+    async def test_clients_are_metered_apart(self):
+        gate = UpstreamGate(
+            rate_per_second=1000,
+            burst=1000,
+            max_concurrency=4,
+            client_rate_per_second=0.0001,
+            client_burst=1,
+        )
+
+        async with gate.spend("1.2.3.4"):
+            pass
+        with pytest.raises(UpstreamError):
+            async with gate.spend("1.2.3.4"):
+                pass
+        async with gate.spend("5.6.7.8"):  # a different caller still has its own share
+            pass
+
+    async def test_a_refused_client_does_not_spend_the_shared_budget(self):
+        gate = UpstreamGate(
+            rate_per_second=0.0001,
+            burst=2,
+            max_concurrency=4,
+            client_rate_per_second=0.0001,
+            client_burst=1,
+        )
+
+        async with gate.spend("1.2.3.4"):
+            pass
+        for _ in range(5):  # all refused by the client bucket, before the shared one
+            with pytest.raises(UpstreamError):
+                async with gate.spend("1.2.3.4"):
+                    pass
+
+        async with gate.spend("5.6.7.8"):  # the second shared token was never taken
+            pass
+
+    async def test_the_client_budget_defaults_to_the_shared_one(self):
+        # Left unset it must not refuse anything the shared budget would have allowed.
+        gate = UpstreamGate(rate_per_second=0.0001, burst=3, max_concurrency=4)
+
+        for _ in range(3):
+            async with gate.spend("1.2.3.4"):
+                pass
+        with pytest.raises(UpstreamError):
+            async with gate.spend("1.2.3.4"):
+                pass
 
 
 class TestRateLimiter:
@@ -301,6 +450,26 @@ class TestRateLimiter:
     def test_the_limited_client_is_the_phone_not_the_proxy(self):
         assert client_ip({"x-forwarded-for": "203.0.113.7, 10.0.0.2"}, "10.0.0.1") == "203.0.113.7"
         assert client_ip({}, "10.0.0.1") == "10.0.0.1"
+
+
+class TestSearchKey:
+    def test_case_and_spacing_do_not_make_a_new_upstream_call(self):
+        assert search_key("  Игра   Престолов ") == search_key("игра престолов")
+
+    def test_different_terms_stay_different(self):
+        assert search_key("игра") != search_key("игры")
+
+
+class TestImagePath:
+    def test_it_accepts_what_a_catalogue_actually_returns(self):
+        # TMDB hands back paths of exactly this shape, minus the leading slash the
+        # route's `{path:path}` has already eaten.
+        for path in ("wIfsGKzgqvR0bfrsQVAmJqzZzX8.jpg", "a_b-c.png", "x.webp"):
+            assert IMAGE_PATH.fullmatch(path)
+
+    def test_it_refuses_anything_else(self):
+        for path in ("", "../etc/passwd", "a/b.jpg", "a.jpg/../b", "a.jpg#x", "a..jpg."):
+            assert not IMAGE_PATH.fullmatch(path)
 
 
 class TestCaches:

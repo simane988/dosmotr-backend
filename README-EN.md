@@ -13,7 +13,9 @@ That is the whole point of the indirection:
   `CATALOG_PROVIDER` in `.env` — installed builds keep working, even if the new source
   spells everything differently.
 - **The upstream key never ships.** It exists only in `.env` on the server. Anyone who
-  pulls the APK apart finds a backend token, and that token is rotatable in one deploy.
+  pulls the APK apart finds a backend token, and that token is rotatable in one deploy —
+  and since such a token will end up in anyone's hands eventually, what actually protects
+  the TMDB key is not the token but a budget (see [below](#what-protects-the-tmdb-key)).
 - **Regional blocks stop mattering.** TMDB refuses requests from Russian IPs, but the
   request it sees comes from this server, not from the phone.
 
@@ -30,7 +32,7 @@ Russian version: [README.md](README.md).
 | `GET /v1/tv/{id}` | `X-Backend-Token` | `TvDetails` | 6 h |
 | `GET /v1/tv/{id}/season/{n}` | `X-Backend-Token` | `SeasonDetails` | 6 h |
 | `GET /v1/movie/{id}` | `X-Backend-Token` | `MovieDetails` | 6 h |
-| `GET /img/{size}/{path}` | none | image bytes | 60 d, on disk |
+| `GET /img/{size}/{path}` | `X-Backend-Token` | image bytes | 60 d, on disk |
 | `GET /healthz` | none | `ok` | — |
 | anything else | — | 404 | — |
 
@@ -44,10 +46,17 @@ dropped here rather than in the app. Series carry `name` and `first_air_date`, f
 carry `title` and `release_date`, and the other field stays null, so `media_type` is the
 only thing the app has to branch on.
 
-Artwork is unauthenticated because the upstream needs no key for it; requiring the token
-would only mean teaching the image loader to send one, for nothing. Sizes are validated
-against the contract's list before anything is fetched, and `{path}` is refused if it
-could climb out of the provider's image tree.
+Artwork needs the token too. No upstream key is spent fetching an image, but an open
+`/img` is a way to make this backend fetch from the provider's image host with our
+address and our bandwidth and store the result on our disk, as many times as anyone
+likes; and an open endpoint on its own tells whoever found the domain that the rest of it
+is worth probing. The app's image loader has to send `X-Backend-Token` — for Coil that is
+one interceptor on the `OkHttpClient`.
+
+Sizes are validated against the contract's list before anything is fetched, and `{path}`
+is checked against the shape a catalogue path actually has: one segment, a name out of
+`[A-Za-z0-9_-]`, an image extension. Checking the shape rather than blacklisting `..` is
+what rejects nested paths, query strings and everything else nobody thought to list.
 
 Two things are pinned here rather than in the app, because both are properties of the
 source and not of the client: `CATALOG_LANGUAGE` (default `ru-RU`) and adult filtering.
@@ -61,6 +70,32 @@ Caddy passes the real address through `X-Forwarded-For`, otherwise every bucket 
 Caddy itself. The buckets live in the process, which is also why the container runs a
 single uvicorn worker: a second one would halve the cache hit rate and double the limits.
 
+## What protects the TMDB key
+
+The backend token ships in every build of the app, so "presented a token" and "is one of
+ours" are not the same thing: whoever decompiles the APK ends up with exactly the rights a
+phone has. The one thing here that cannot be restored in a single deploy is the TMDB key,
+so it is guarded by a budget rather than by the token.
+
+Only cache misses are counted — a hit costs the source nothing and is never shed. Every
+miss is charged twice: to a shared budget (10 r/s, burst 40) and to the caller's own
+(1 r/s, burst 15). Without the second bucket the first is worth very little: one address
+asking for a fresh search term every 200ms drains the shared budget outright, everyone
+else gets 503, and the source is being hammered at full rate throughout. The client bucket
+is charged first, so a caller already over its share cannot take a token out of the shared
+one on its way to being refused. The refusal is a 503, not a 429: the client's request
+rate is fine, it is us declining to spend somebody else's quota.
+
+Artwork gets its own budget (40 r/s, burst 120; 8 r/s, burst 60 per client) and its own
+concurrency slots: a screenful of new posters is twenty misses at once, and it must
+neither eat the catalogue's quota nor hold the slots `/v1` needs.
+
+The search cache key is normalised — case and spacing are collapsed. `Игра`, `игра ` and
+`игра` are one miss between them rather than three, which is exactly the difference
+between an accidental flood and a deliberate one.
+
+All of the ceilings are configurable: `UPSTREAM_*` and `IMAGE_UPSTREAM_*` in `.env`.
+
 ## Layout
 
 ```
@@ -70,6 +105,7 @@ app/
 ├── config.py        settings from the environment
 ├── cache.py         JSON in memory (TTL + LRU + single-flight), artwork on disk
 ├── ratelimit.py     per-IP token buckets
+├── upstream.py      the source budget — shared and per client
 └── providers/
     ├── base.py      CatalogProvider — what a source has to be able to do
     └── tmdb.py      the only adapter today
@@ -143,7 +179,10 @@ curl -so /dev/null -w '%{http_code}\n' \
   "https://dosmotr.g3ck0-tech.ru/v1/search?query=breaking"           # 403 — no token
 curl -H "X-Backend-Token: $BACKEND_TOKEN" \
   "https://dosmotr.g3ck0-tech.ru/v1/search?query=breaking" | head -c 200
-curl -sI https://dosmotr.g3ck0-tech.ru/img/w342/xyz.jpg | grep -i x-cache-status
+curl -so /dev/null -w '%{http_code}\n' \
+  https://dosmotr.g3ck0-tech.ru/img/w342/xyz.jpg                     # 403 — artwork too
+curl -sI -H "X-Backend-Token: $BACKEND_TOKEN" \
+  https://dosmotr.g3ck0-tech.ru/img/w342/xyz.jpg | grep -i x-cache-status
 ```
 
 ## Tests
@@ -175,6 +214,11 @@ backend.token=<the same BACKEND_TOKEN>
 Then `./gradlew installRelease`. A build with no `backend.url` still compiles: search and
 refresh are disabled and only manual entry works.
 
+`X-Backend-Token` is now needed by the image loader as well, not only by Retrofit: in the
+app that is an interceptor on the `OkHttpClient` handed to Coil. A build where only
+Retrofit sets the header will search and open titles fine but show placeholders in place
+of every poster.
+
 ## Rotating the token
 
 ```bash
@@ -182,8 +226,9 @@ $EDITOR .env && docker compose up -d
 ```
 
 Then rebuild the app with the new `backend.token`. Old builds start getting 403 and show
-the "поиск недоступен" empty state; the library keeps working, since Room is the source
-of truth and only search and refresh need the network.
+the "поиск недоступен" empty state, and artwork goes with it — it is behind the same token
+now. The library keeps working, since Room is the source of truth and only search and
+refresh need the network.
 
 ## Attribution
 
